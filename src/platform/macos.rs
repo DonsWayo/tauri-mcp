@@ -9,6 +9,13 @@ use crate::platform::shared::{get_window_title, handle_screenshot_task};
 use crate::shared::ScreenshotParams;
 use crate::tools::take_screenshot::process_image;
 
+/// Take a screenshot on macOS.
+///
+/// Uses `screencapture -l <CGWindowID>` rather than xcap, which avoids the
+/// Screen Recording TCC permission requirement for the host app and also
+/// avoids a crash in `xcap::Window::all()` that occurs on macOS when any
+/// on-screen window has coordinates that don't map to a display (a known
+/// regression with certain system UI windows on recent macOS versions).
 pub async fn take_screenshot<R: Runtime>(
     params: ScreenshotParams,
     window_context: ScreenshotContext<R>,
@@ -19,70 +26,90 @@ pub async fn take_screenshot<R: Runtime>(
         .window_label
         .clone()
         .unwrap_or_else(|| "main".to_string());
+    let application_name = params.application_name.clone().unwrap_or_default();
 
     handle_screenshot_task(move || {
+        // Get the Tauri window title (used to find the CGWindowID below)
         let window_title = get_window_title(&window_clone)
             .unwrap_or_else(|_| window_label.clone());
 
-        info!("[TAURI-MCP] Looking for window: {} (label: {})", window_title, window_label);
+        info!("[TAURI-MCP] Screenshot requested for window '{}' (label: {})", window_title, window_label);
 
-        // Find the window ID via CGWindowListCopyWindowInfo.
-        // This does NOT require Screen Recording permission.
-        let wid = find_window_id_by_app("nucel")
+        // Find the CGWindowID without requiring Screen Recording permission
+        let wid = find_window_id(&window_title, &application_name)
             .ok_or_else(|| Error::WindowOperationFailed(
-                "nucel-app window not found on screen".to_string()
+                format!("Window '{}' not found on screen. Make sure the window is visible and not minimized.", window_title)
             ))?;
 
-        info!("[TAURI-MCP] Found window WID={}, capturing via screencapture", wid);
+        info!("[TAURI-MCP] Capturing window WID={} via screencapture", wid);
 
-        let tmp_path = format!("/tmp/nucel-mcp-ss-{}.png", wid);
+        let tmp_path = format!("/tmp/tauri-mcp-screenshot-{}.png", wid);
 
-        // screencapture -l captures a specific window by CGWindowID.
-        // It uses the screencapture binary's own TCC permission, not the app's.
+        // `screencapture -l <WID>` captures a specific window by CGWindowID.
+        // This binary has its own TCC entry — it does not inherit the host
+        // app's permission level, so it works even when the Tauri debug binary
+        // has not been granted Screen Recording access.
         let status = std::process::Command::new("screencapture")
             .args(["-l", &wid.to_string(), "-x", &tmp_path])
             .status()
-            .map_err(|e| Error::WindowOperationFailed(format!("screencapture spawn failed: {}", e)))?;
+            .map_err(|e| Error::WindowOperationFailed(
+                format!("Failed to launch screencapture: {}", e)
+            ))?;
 
         if !status.success() {
             return Err(Error::WindowOperationFailed(
-                "screencapture returned non-zero exit code".to_string()
+                "screencapture exited with a non-zero status code. \
+                 Ensure Terminal (or your terminal emulator) has Screen Recording permission \
+                 in System Settings → Privacy & Security → Screen Recording.".to_string()
             ));
         }
 
         let png_data = std::fs::read(&tmp_path)
-            .map_err(|e| Error::WindowOperationFailed(format!("Failed to read screenshot file: {}", e)))?;
+            .map_err(|e| Error::WindowOperationFailed(
+                format!("Failed to read screenshot file: {}", e)
+            ))?;
         let _ = std::fs::remove_file(&tmp_path);
 
         info!("[TAURI-MCP] Captured {} bytes", png_data.len());
 
         let dynamic_image = image::load_from_memory(&png_data)
-            .map_err(|e| Error::WindowOperationFailed(format!("Failed to decode PNG: {}", e)))?;
+            .map_err(|e| Error::WindowOperationFailed(
+                format!("Failed to decode captured PNG: {}", e)
+            ))?;
 
         process_image(dynamic_image, &params_clone).map(create_success_response)
-    }).await
+    })
+    .await
 }
 
-/// Enumerate on-screen windows via CGWindowListCopyWindowInfo and return the
-/// CGWindowID of the first window whose owner name contains `app_name`.
-/// This call does NOT require Screen Recording permission on macOS.
-fn find_window_id_by_app(app_name: &str) -> Option<u32> {
-    use std::ffi::c_void;
+/// Enumerate on-screen windows via `CGWindowListCopyWindowInfo` and return
+/// the `CGWindowID` of the best matching window.
+///
+/// Search order:
+/// 1. Exact match on owner name
+/// 2. Case-insensitive owner name contains `window_title` or `application_name`
+/// 3. Case-insensitive window name (kCGWindowName) contains either term
+///
+/// `CGWindowListCopyWindowInfo` does **not** require Screen Recording permission.
+fn find_window_id(window_title: &str, application_name: &str) -> Option<u32> {
+    use std::ffi::{c_void, CStr, CString};
 
     #[allow(non_camel_case_types)]
     type CGWindowID = u32;
     #[allow(non_camel_case_types)]
     type CGWindowListOption = u32;
 
-    const KCG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY: CGWindowListOption = 1;
+    const KCG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY: CGWindowListOption = 1 << 0;
     const KCG_NULL_WINDOW_ID: CGWindowID = 0;
+    const KCF_STRING_ENCODING_UTF8: u32 = 0x08000100;
+    const KCF_NUMBER_SINT32_TYPE: i32 = 3;
 
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
         fn CGWindowListCopyWindowInfo(
             option: CGWindowListOption,
-            relativeToWindow: CGWindowID,
-        ) -> *mut c_void; // CFArrayRef
+            relative_to: CGWindowID,
+        ) -> *mut c_void;
     }
 
     #[link(name = "CoreFoundation", kind = "framework")]
@@ -90,82 +117,142 @@ fn find_window_id_by_app(app_name: &str) -> Option<u32> {
         fn CFArrayGetCount(arr: *const c_void) -> isize;
         fn CFArrayGetValueAtIndex(arr: *const c_void, idx: isize) -> *const c_void;
         fn CFDictionaryGetValue(dict: *const c_void, key: *const c_void) -> *const c_void;
-        fn CFStringGetCStringPtr(s: *const c_void, encoding: u32) -> *const i8;
-        fn CFStringGetLength(s: *const c_void) -> isize;
-        fn CFStringGetCString(s: *const c_void, buf: *mut i8, buf_size: isize, encoding: u32) -> bool;
-        fn CFNumberGetValue(number: *const c_void, the_type: i32, value_ptr: *mut c_void) -> bool;
+        fn CFStringCreateWithCString(
+            alloc: *const c_void,
+            c_str: *const i8,
+            encoding: u32,
+        ) -> *mut c_void;
+        fn CFStringGetCString(
+            s: *const c_void,
+            buf: *mut i8,
+            buf_size: isize,
+            encoding: u32,
+        ) -> bool;
+        fn CFNumberGetValue(
+            number: *const c_void,
+            the_type: i32,
+            value_ptr: *mut c_void,
+        ) -> bool;
         fn CFRelease(cf: *const c_void);
     }
 
-    const KCF_STRING_ENCODING_UTF8: u32 = 0x08000100;
-    const KCF_NUMBER_SINT32_TYPE: i32 = 3;
-
-    // Build CFString keys using __CFConstantStringClassReference trick via static literals
-    // Instead, use a helper that creates a temporary CFString from a Rust str
-    fn cf_string_from_str(s: &str) -> *mut c_void {
-        unsafe extern "C" {
-            fn CFStringCreateWithCString(
-                alloc: *const c_void,
-                c_str: *const i8,
-                encoding: u32,
-            ) -> *mut c_void;
-        }
-        let c = std::ffi::CString::new(s).unwrap();
-        unsafe { CFStringCreateWithCString(std::ptr::null(), c.as_ptr(), KCF_STRING_ENCODING_UTF8) }
+    /// Create a temporary CFStringRef from a Rust `&str`. Caller must CFRelease.
+    unsafe fn make_cfstring(s: &str) -> *mut c_void {
+        let c = CString::new(s).unwrap_or_default();
+        CFStringCreateWithCString(std::ptr::null(), c.as_ptr(), KCF_STRING_ENCODING_UTF8)
     }
 
-    fn cf_string_to_rust(s: *const c_void) -> Option<String> {
-        if s.is_null() { return None; }
-        let mut buf = vec![0i8; 512];
-        unsafe {
-            if CFStringGetCString(s, buf.as_mut_ptr(), 512, KCF_STRING_ENCODING_UTF8) {
-                let c_str = std::ffi::CStr::from_ptr(buf.as_ptr());
-                Some(c_str.to_string_lossy().to_string())
-            } else {
-                None
-            }
+    /// Read a CFStringRef into a Rust String (max 1 KiB).
+    unsafe fn read_cfstring(s: *const c_void) -> Option<String> {
+        if s.is_null() {
+            return None;
+        }
+        let mut buf = vec![0i8; 1024];
+        if CFStringGetCString(s, buf.as_mut_ptr(), 1024, KCF_STRING_ENCODING_UTF8) {
+            CStr::from_ptr(buf.as_ptr())
+                .to_str()
+                .ok()
+                .map(|s| s.to_owned())
+        } else {
+            None
         }
     }
 
-    let app_lower = app_name.to_lowercase();
+    let title_lc = window_title.to_lowercase();
+    let app_lc = if application_name.is_empty() {
+        title_lc.clone()
+    } else {
+        application_name.to_lowercase()
+    };
 
     unsafe {
         let list = CGWindowListCopyWindowInfo(
             KCG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY,
             KCG_NULL_WINDOW_ID,
         );
-        if list.is_null() { return None; }
+        if list.is_null() {
+            return None;
+        }
+
+        let owner_key = make_cfstring("kCGWindowOwnerName");
+        let name_key = make_cfstring("kCGWindowName");
+        let number_key = make_cfstring("kCGWindowNumber");
+        let onscreen_key = make_cfstring("kCGWindowIsOnscreen");
 
         let count = CFArrayGetCount(list);
-        let owner_key = cf_string_from_str("kCGWindowOwnerName");
-        let number_key = cf_string_from_str("kCGWindowNumber");
 
-        let mut result = None;
+        // Collect candidates with a priority score (lower = better)
+        let mut best: Option<(u32, u32)> = None; // (priority, wid)
 
         for i in 0..count {
             let dict = CFArrayGetValueAtIndex(list, i);
-            if dict.is_null() { continue; }
+            if dict.is_null() {
+                continue;
+            }
 
-            let owner_ref = CFDictionaryGetValue(dict, owner_key as *const c_void);
-            if let Some(owner) = cf_string_to_rust(owner_ref) {
-                if owner.to_lowercase().contains(&app_lower) {
-                    let num_ref = CFDictionaryGetValue(dict, number_key as *const c_void);
-                    if !num_ref.is_null() {
-                        let mut wid: i32 = 0;
-                        if CFNumberGetValue(num_ref, KCF_NUMBER_SINT32_TYPE, &mut wid as *mut _ as *mut c_void) {
-                            info!("[TAURI-MCP] Found window: owner={} WID={}", owner, wid);
-                            result = Some(wid as u32);
-                            break;
-                        }
+            // Skip off-screen windows
+            let onscreen_ref = CFDictionaryGetValue(dict, onscreen_key as *const c_void);
+            if onscreen_ref.is_null() {
+                continue;
+            }
+
+            let owner = read_cfstring(
+                CFDictionaryGetValue(dict, owner_key as *const c_void)
+            )
+            .unwrap_or_default();
+            let win_name = read_cfstring(
+                CFDictionaryGetValue(dict, name_key as *const c_void)
+            )
+            .unwrap_or_default();
+
+            let owner_lc = owner.to_lowercase();
+            let win_name_lc = win_name.to_lowercase();
+
+            // Priority 1: exact owner name match
+            // Priority 2: owner contains app_lc
+            // Priority 3: owner contains title_lc
+            // Priority 4: window name contains title_lc
+            let priority = if owner_lc == app_lc || owner_lc == title_lc {
+                1
+            } else if owner_lc.contains(&app_lc) {
+                2
+            } else if owner_lc.contains(&title_lc) {
+                3
+            } else if win_name_lc.contains(&title_lc) || win_name_lc.contains(&app_lc) {
+                4
+            } else {
+                continue;
+            };
+
+            let num_ref = CFDictionaryGetValue(dict, number_key as *const c_void);
+            if num_ref.is_null() {
+                continue;
+            }
+            let mut wid: i32 = 0;
+            if CFNumberGetValue(
+                num_ref,
+                KCF_NUMBER_SINT32_TYPE,
+                &mut wid as *mut _ as *mut c_void,
+            ) {
+                if best.map_or(true, |(p, _)| priority < p) {
+                    info!(
+                        "[TAURI-MCP] Candidate: owner='{}' name='{}' WID={} priority={}",
+                        owner, win_name, wid, priority
+                    );
+                    best = Some((priority, wid as u32));
+                    if priority == 1 {
+                        break; // can't do better
                     }
                 }
             }
         }
 
         CFRelease(owner_key as *const c_void);
+        CFRelease(name_key as *const c_void);
         CFRelease(number_key as *const c_void);
+        CFRelease(onscreen_key as *const c_void);
         CFRelease(list);
 
-        result
+        best.map(|(_, wid)| wid)
     }
 }
